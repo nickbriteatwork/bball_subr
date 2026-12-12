@@ -311,6 +311,29 @@ tr.edrow-off .edn { opacity: .55; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --foul3: #FF9A3D; --foul4: #FF6B5E; } }
 :root[data-theme="dark"] { --foul3: #FF9A3D; --foul4: #FF6B5E; }
 
+/* bench screen */
+.bn-head { text-align: center; padding-block: 12px; }
+.bn-clock { font-family: var(--head); font-weight: 700; font-size: 64px; line-height: 1; font-variant-numeric: tabular-nums; }
+.bn-sub { font-family: var(--head); font-weight: 700; font-size: 30px; line-height: 1.1; }
+.bn-list { display: flex; flex-direction: column; gap: 10px; }
+.bn-item { display: grid; grid-template-columns: 92px 1fr; gap: 12px; align-items: start; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px; }
+.bn-item.due { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.bn-time { font-family: var(--head); font-weight: 700; font-size: 40px; line-height: 1; font-variant-numeric: tabular-nums; text-align: center; padding-top: 2px; }
+.bn-time.small { font-size: 20px; line-height: 1.1; padding-top: 6px; }
+.bn-time small { display: block; font-size: 14px; letter-spacing: .1em; margin-top: 4px; }
+.bn-who { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.bn-row { display: grid; grid-template-columns: 46px 1fr; gap: 8px; align-items: start; font-size: 21px; font-weight: 600; line-height: 1.25; }
+.bn-row b { font-family: var(--head); font-size: 24px; }
+.bn-tag { font-family: var(--head); font-weight: 700; font-size: 15px; letter-spacing: .08em; border-radius: 6px; text-align: center; padding: 3px 0; margin-top: 3px; }
+.bn-row.off .bn-tag { background: var(--bad-soft); color: var(--bad); }
+.bn-row.on .bn-tag { background: var(--good); color: #fff; }
+.bn-item.due .bn-tag { background: rgba(255,255,255,.9); color: #7A2E05; }
+.bn-empty { text-align: center; font-size: 18px; }
+.tab { font-size: 10px; letter-spacing: .03em; min-width: 0; }
+
+.bn-made { align-self: flex-start; min-height: 46px; padding: 0 26px; font-size: 18px; margin-top: 2px; }
+.bn-item.due .bn-made { background: #fff; color: #7A2E05; border-color: #fff; }
+
 body{padding-top:calc(12px + env(safe-area-inset-top,0px))}
 [hidden]{display:none!important}</style>
 </head><body><div id="app"></div><div id="toast"></div><nav id="tabs" class="tabs" aria-label="Sections"></nav><div id="sheet"></div>
@@ -537,6 +560,105 @@ var Engine = (function () {
       ps = pe;
     }
     return { count: count, prev: prev };
+  }
+
+  // Replace one finished period with an equal share of court time for everyone who was there.
+  // Returns the in/out events to add and the old in/out events to remove; the caller applies them.
+  // Each player's share is C x length / players, capped at the time they were available (late arrival, injury).
+  // The shares are laid out as a rotation, so there are never more than C players on court and the quarter ends with C on court.
+  function equalQuarter(game, per) {
+    var lens = game.lens, C = game.cfg.onCourt, EPS = 1e-6, id, k, i;
+    if (per < 0 || per >= lens.length) return { ok: false, msg: 'That period is not available.' };
+    var ps = periodStart(lens, per), L = lens[per], pe = ps + L;
+    var A = derive(game, ps).P, B = derive(game, pe).P;
+    var evs = game.events.map(function (e, ix) { return [e, ix]; }).sort(function (x, y) { return x[0].t - y[0].t || x[1] - y[1]; }).map(function (x) { return x[0]; });
+    var ids = [], info = {};
+    for (id in B) {
+      var a = B[id].avail - (A[id] ? A[id].avail : 0);
+      if (a < 0.5) continue;
+      var ivs = [], start = (A[id] && A[id].status === 'avail') ? ps : null;
+      evs.forEach(function (e) {
+        if (e.p !== id || e.t <= ps || e.t > pe) return;
+        if (e.type === 'avail') { if (start == null) start = e.t; }
+        else if (e.type === 'inj' || e.type === 'fo') { if (start != null) { ivs.push([start, e.t]); start = null; } }
+      });
+      if (start != null) ivs.push([start, pe]);
+      ivs = ivs.filter(function (iv) { return iv[1] - iv[0] > 0.5; });
+      if (!ivs.length) continue;
+      info[id] = { a: a, ivs: ivs, full: a >= L - 0.5, on0: !!(A[id] && A[id].on) };
+      if (!info[id].full && ivs.length > 1) return { ok: false, msg: 'A player was hurt or arrived more than once in this period, so the time cannot be spread automatically.' };
+      ids.push(id);
+    }
+    var n = ids.length;
+    if (!n) return { ok: false, msg: 'Nobody was available in this period.' };
+    var m = {}, pieces = {};
+    if (n <= C) {
+      ids.forEach(function (x) { m[x] = info[x].a; pieces[x] = info[x].ivs.map(function (iv) { return [iv[0], iv[1]]; }); });
+    } else {
+      // Split the period wherever someone's availability starts or stops. Inside each slice everyone present is either
+      // there for all of it or not at all, so a plain wrap-around rotation works in each slice.
+      var cuts = [ps, pe];
+      ids.forEach(function (x) { if (!info[x].full) { cuts.push(info[x].ivs[0][0], info[x].ivs[0][1]); } });
+      cuts = cuts.filter(function (t) { return t >= ps - EPS && t <= pe + EPS; }).sort(function (u, v) { return u - v; });
+      var slices = [];
+      for (i = 0; i + 1 < cuts.length; i++) if (cuts[i + 1] - cuts[i] > 0.01) slices.push([cuts[i], cuts[i + 1]]);
+      var partial = ids.filter(function (x) { return !info[x].full; }), full = ids.filter(function (x) { return info[x].full; });
+      function active(x, sl) { var iv = info[x].ivs[0]; return info[x].full || (iv[0] <= sl[0] + 0.01 && iv[1] >= sl[1] - 0.01); }
+      // for a target share lam: partials play the same fraction of their time as they are there; the rest of the capacity goes to the full-period players
+      function trial(lam) {
+        var y = {}, z = [], feasible = true, mF = 0;
+        partial.forEach(function (x) { y[x] = Math.min(info[x].a, lam) / info[x].a; });
+        slices.forEach(function (sl, q) {
+          var len = sl[1] - sl[0], used = 0;
+          partial.forEach(function (x) { if (active(x, sl)) used += y[x] * len; });
+          var left = C * len - used;
+          if (left < -0.001) feasible = false;
+          var zq = full.length ? Math.max(0, Math.min(len, left / full.length)) : 0;
+          z.push(zq); mF += zq;
+        });
+        return { y: y, z: z, ok: feasible, mF: mF };
+      }
+      var lo2 = 0, hi2 = L, lam2 = 0;
+      if (full.length) { for (i = 0; i < 60; i++) { var md2 = (lo2 + hi2) / 2, tr = trial(md2); if (tr.ok && tr.mF >= md2) lo2 = md2; else hi2 = md2; } }
+      else { for (i = 0; i < 60; i++) { var md3 = (lo2 + hi2) / 2; if (trial(md3).ok) lo2 = md3; else hi2 = md3; } }
+      lam2 = lo2;
+      var fin = trial(lam2), scale = full.length && fin.mF > 0 ? Math.min(1, lam2 / fin.mF) : 1;
+      ids.forEach(function (x) { pieces[x] = []; m[x] = info[x].full ? 0 : Math.min(info[x].a, lam2); });
+      var prevEnd = ids.filter(function (x) { return info[x].on0; });
+      slices.forEach(function (sl, q) {
+        var t0 = sl[0], len = sl[1] - sl[0], amts = [];
+        var order = full.filter(function (x) { return prevEnd.indexOf(x) >= 0; }).concat(full.filter(function (x) { return prevEnd.indexOf(x) < 0; }));
+        order.forEach(function (x) { var amt = fin.z[q] * scale; if (amt > 0.01) amts.push([x, amt]); });
+        partial.forEach(function (x) { if (active(x, sl)) { var amt = fin.y[x] * len; if (amt > 0.01) amts.push([x, amt]); } });
+        var u = 0, endNow = [];
+        amts.forEach(function (pr) {
+          var x = pr[0], amt = Math.min(pr[1], len), mach = Math.floor((u + 0.0001) / len), off = u - mach * len;
+          if (mach >= C) return;
+          if (off + amt <= len + 0.0001) pieces[x].push([t0 + off, t0 + Math.min(len, off + amt)]);
+          else { pieces[x].push([t0 + off, t0 + len]); pieces[x].push([t0, t0 + (off + amt - len)]); }
+          u += amt;
+        });
+        endNow = []; ids.forEach(function (x) { var pc = pieces[x]; if (pc.length && Math.abs(pc[pc.length - 1][1] - sl[1]) < 0.02 || pc.some(function (c) { return Math.abs(c[1] - sl[1]) < 0.02; })) endNow.push(x); });
+        prevEnd = endNow;
+      });
+      full.forEach(function (x) { var tot = 0; pieces[x].forEach(function (c) { tot += c[1] - c[0]; }); m[x] = tot; });
+      partial.forEach(function (x) { var tot = 0; pieces[x].forEach(function (c) { tot += c[1] - c[0]; }); m[x] = tot; });
+    }
+    // events: drop the old in/out inside the period, then switch players on and off to match their pieces
+    var removed = game.events.filter(function (e) { return (e.type === 'in' || e.type === 'out') && e.t > ps && e.t < pe; });
+    var added = [];
+    ids.forEach(function (q) {
+      var pc = (pieces[q] || []).slice().sort(function (u, v) { return u[0] - v[0]; }), merged = [];
+      pc.forEach(function (c) { var last = merged[merged.length - 1]; if (last && c[0] - last[1] < 0.01) last[1] = c[1]; else merged.push([c[0], c[1]]); });
+      var on0 = info[q].on0;
+      if (on0 && !(merged.length && merged[0][0] <= ps + 0.01)) added.push({ t: ps, type: 'out', p: q });
+      merged.forEach(function (c, ix) {
+        if (!(ix === 0 && on0 && c[0] <= ps + 0.01)) added.push({ t: c[0], type: 'in', p: q });
+        if (c[1] < pe - 0.01) added.push({ t: c[1], type: 'out', p: q });
+      });
+    });
+    var mins = ids.map(function (q) { return m[q]; });
+    return { ok: true, added: added, removed: removed, minutes: m, players: ids.length, min: Math.min.apply(null, mins), max: Math.max.apply(null, mins) };
   }
 
   function planOnce(game, tau, opts) {
@@ -890,7 +1012,7 @@ var Engine = (function () {
   }
 
   return {
-    derive: derive, plan: plan, sitHistory: sitHistory, heightTarget: heightTarget, mean: mean, seasonOwe: seasonOwe, rankBench: rankBench,
+    derive: derive, plan: plan, sitHistory: sitHistory, equalQuarter: equalQuarter, heightTarget: heightTarget, mean: mean, seasonOwe: seasonOwe, rankBench: rankBench,
     periodStart: periodStart, totalLen: totalLen, breakCredit: breakCredit, periodName: periodName,
     buildSlots: buildSlots
   };
@@ -1094,7 +1216,7 @@ var Engine = (function () {
   /* ---------------- clock ---------------- */
   function startClock(g) {
     var c = g.clock; if (c.ended) return;
-    c.run = true; c.at = Date.now();
+    c.run = true; c.at = Date.now(); g.eq = null; g.late = null;
     ensureAudio(); wake(true); save();
   }
   function stopClock(g) { var c = g.clock; c.el = clockElapsed(g); c.run = false; wake(false); save(); }
@@ -1105,6 +1227,9 @@ var Engine = (function () {
     c.ended = true;
     g.events.push({ t: tauNow(g), type: 'brk', credit: Engine.breakCredit(g.cfg, c.per), per: c.per, grp: uid() });
     g.manual = (g.manual || []).filter(function (l) { return l.s >= tauNow(g) - 1.5; });
+    // keep the changes that were listed for this period but never logged, so the Bench screen can still offer to record them
+    var late = g._plan ? benchItems(g, g._plan, c.per, onCourtIds(g, tauNow(g)), tauNow(g)) : [];
+    g.late = late.length ? { per: c.per, items: late.map(function (it) { return { s: it.s, rem: it.rem, outs: it.outs, ins: it.ins, start: it.start }; }) } : null;
     replan(g, { fresh: true }); save(); beep(2);
   }
   function nextPeriod(g, force) {
@@ -1146,6 +1271,7 @@ var Engine = (function () {
     var c = g.clock;
     if (c.run && clockElapsed(g) >= g.lens[c.per]) { endPeriod(g, false); render(); return; }
     updateLive(g);
+    updateBench(g);
   }
 
   /* ---------------- audio + wake lock ---------------- */
@@ -1296,6 +1422,8 @@ var Engine = (function () {
     for (var i = g.events.length - 1; i >= 0; i--) {
       if (g.events[i].type === 'brk' || g.events[i].grp === 'start') continue;
       var grp = g.events[i].grp;
+      if (grp && String(grp).indexOf('eq:') === 0 && g.eq && g.eq.grp === grp) { H.equndo(); return; }
+      if (grp && String(grp).indexOf('bm:') === 0 && g.bm && g.bm.grp === grp) { H.benchundo(); return; }
       g.events = g.events.filter(function (e) { return e.grp !== grp || e.type === 'brk'; });
       replan(g); save(); showToast('Undone'); render(); return;
     }
@@ -1304,8 +1432,8 @@ var Engine = (function () {
 
   /* ---------------- toast ---------------- */
   var toastTimer = null;
-  function showToast(msg, withUndo) {
-    UI.toast = { msg: msg, undo: !!withUndo };
+  function showToast(msg, withUndo, act) {
+    UI.toast = { msg: msg, undo: !!withUndo, act: act || 'undo' };
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { UI.toast = null; renderToast(); }, 5000);
     render();
@@ -1314,13 +1442,14 @@ var Engine = (function () {
     var t = $('#toast');
     if (!UI.toast) { t.innerHTML = ''; return; }
     t.innerHTML = '<div class="toast" role="status"><span>' + esc(UI.toast.msg) + '</span>' +
-      (UI.toast.undo ? '<button data-act="undo">Undo</button>' : '') + '</div>';
+      (UI.toast.undo ? '<button data-act="' + UI.toast.act + '">Undo</button>' : '') + '</div>';
   }
 
   /* ---------------- views ---------------- */
   var ICON = {
     game: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3v18M5.6 5.6c3 3 3 10.8 0 12.8M18.4 5.6c-3 3-3 10.8 0 12.8"/></svg>',
     plan: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg>',
+    bench: '<svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>',
     court: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M12 5v14M3 9.5h3v5H3M21 9.5h-3v5h3"/><circle cx="12" cy="12" r="2"/></svg>',
     season: '<svg viewBox="0 0 24 24"><path d="M5 20V10M12 20V4M19 20v-7"/></svg>',
     team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.5 2.7-6 6-6s6 2.5 6 6M16 5a3 3 0 010 6M18 14c2 .8 3 3 3 6"/></svg>'
@@ -1336,7 +1465,7 @@ var Engine = (function () {
   function fatClass(f) { return f >= 0.9 ? 'bad' : f >= 0.65 ? 'warn' : ''; }
 
   function tabsHtml() {
-    var t = [['game', 'Game'], ['plan', 'Plan'], ['court', 'Court'], ['season', 'Season'], ['team', 'Team']];
+    var t = [['game', 'Game'], ['plan', 'Plan'], ['bench', 'Bench'], ['court', 'Court'], ['season', 'Season'], ['team', 'Team']];
     return '<div class="tabs-in">' + t.map(function (x) {
       return '<button class="tab' + (UI.tab === x[0] ? ' on' : '') + '" data-act="tab" data-v="' + x[0] + '">' + ICON[x[0]] + x[1] + '</button>';
     }).join('') + '</div>';
@@ -1518,7 +1647,10 @@ var Engine = (function () {
       var nname = Engine.periodName(g.cfg, ended ? per + 1 : per), seg0 = g._plan && g._plan.segments[0];
       var nextStart = Engine.periodStart(g.lens, ended ? per + 1 : per);
       var five = seg0 && Math.abs(seg0.s - nextStart) < 1 ? seg0.lineup : null;
+      var ej = ended ? per : per - 1, ejName = Engine.periodName(g.cfg, ej);
+      var eqNote = g.eq && g.eq.per === ej ? '<div class="note">' + esc(g.eq.msg) + ' <button class="btn small" data-act="equndo">Undo</button></div>' : '';
       h += '<div class="banner brk"><div class="bh"><span>Break · starting five for ' + nname + '</span></div>' +
+        eqNote +
         (five ? '<div class="five">' + five.slice().sort(function (a, b) { return (parseInt(pl(a).num, 10) || 0) - (parseInt(pl(b).num, 10) || 0); }).map(function (id) { return '<span><b>' + esc(pl(id).num) + '</b> ' + esc(pl(id).name) + '</span>'; }).join('') + '</div>' : '') +
         (pd && pd.now ? '<div class="bl">' + (pd.outs.length ? '<em>OFF</em><span>' + names(pd.outs) + '</span>' : '') + (pd.ins.length ? '<em>ON</em><span>' + names(pd.ins) + '</span>' : '') +
           '</div><div class="bb"><button class="btn solid grow" data-act="makesubs">Use this five</button><button class="btn" data-act="skip">Keep current five</button></div>'
@@ -1692,45 +1824,44 @@ var Engine = (function () {
       return '<button class="srow" style="grid-template-columns:1fr auto" data-act="awards" data-id="' + g.id + '"><span><b>' + esc(g.opp ? 'vs ' + g.opp : 'Game') + '</b> <span class="small muted">' + esc(g.date) + '</span><br>' + line + '</span><span class="muted">›</span></button>';
     }).join('') + '</div>';
   }
+  // The awards screen keeps its choices in UI.aw and redraws itself with the player lists written straight into the page.
   function openAwards(gid) {
-    var g = DB.games.filter(function (x) { return x.id === gid; })[0]; if (!g) return;
-    var P = Engine.derive(g, g.finalTau).P;
-    UI.awardIds = Object.keys(P).sort(function (a, b) { return (parseInt(pl(a).num, 10) || 0) - (parseInt(pl(b).num, 10) || 0); });
-    var aw = g.awards || {};
-    UI.awardTeam = !!aw.team;
-    var h = '<h2>Game awards</h2><div class="muted">' + esc(g.opp ? 'vs ' + g.opp : 'Game') + ' · ' + esc(g.date) + '. Pick the top three. Each can have a player who gets an assist point, including one of the other top three.</div>';
-    AWARDS.forEach(function (a) {
-      h += '<div class="card flat stack" style="gap:8px"><div class="field"><label for="aw-' + a[0] + '-p">' + a[3] + '</label><select id="aw-' + a[0] + '-p"></select></div>' +
-        '<div class="field"><label for="aw-' + a[0] + '-a">Assist · 1 point (optional)</label><select id="aw-' + a[0] + '-a"></select></div></div>';
-    });
-    h += '<div class="card flat stack" style="gap:8px"><div class="field"><label>Whole team · 1 point each</label><div class="seg" id="aw-team"><button class="' + (UI.awardTeam ? '' : 'on') + '" data-act="teampt" data-v="0">No</button><button class="' + (UI.awardTeam ? 'on' : '') + '" data-act="teampt" data-v="1">Yes, they played well</button></div>' +
-      '<span class="small muted">Everyone at the game gets 1 point.</span></div></div>';
-    openSheet(h + '<button class="btn primary wide" data-act="saveaw" data-id="' + gid + '">Save awards</button><button class="btn wide" data-act="closesheet">' + (awardsSet(g) ? 'Cancel' : 'Skip for now') + '</button>');
-    AWARDS.forEach(function (a) { $('#aw-' + a[0] + '-p').dataset.init = (aw[a[0]] && aw[a[0]].p) || ''; $('#aw-' + a[0] + '-a').dataset.init = (aw[a[0]] && aw[a[0]].a) || ''; });
-    refreshAwards(true);
+    var g = gameById(gid); if (!g) return;
+    var P = Engine.derive(g, g.finalTau).P, aw = g.awards || {};
+    UI.awG = gid;
+    UI.awIds = Object.keys(P).sort(function (a, b) { return (parseInt(pl(a).num, 10) || 0) - (parseInt(pl(b).num, 10) || 0); });
+    UI.aw = { team: !!aw.team };
+    AWARDS.forEach(function (a) { UI.aw[a[0]] = { p: (aw[a[0]] && aw[a[0]].p) || '', a: (aw[a[0]] && aw[a[0]].a) || '' }; });
+    paintAwards(false);
   }
-  // A player can only take one of the three places, so once chosen they drop out of the other two lists.
-  // Anyone except the winner of that place can be given its assist.
-  function refreshAwards(initial) {
-    var ids = UI.awardIds, val = {};
-    AWARDS.forEach(function (a) {
-      var pe = $('#aw-' + a[0] + '-p'), ae = $('#aw-' + a[0] + '-a');
-      val[a[0] + 'p'] = initial ? pe.dataset.init : pe.value;
-      val[a[0] + 'a'] = initial ? ae.dataset.init : ae.value;
+  function paintAwards(keepScroll) {
+    var g = gameById(UI.awG), ids = UI.awIds, st = UI.aw; if (!g) return;
+    var used = {};
+    AWARDS.forEach(function (a) {   // keep the choices valid: one place each, and an assist needs a different winner
+      var c = st[a[0]];
+      if (ids.indexOf(c.p) < 0 || used[c.p]) c.p = '';
+      if (c.p) used[c.p] = 1;
+      if (!c.p || c.a === c.p || ids.indexOf(c.a) < 0) c.a = '';
     });
-    function fill(el, list, cur, blank) {
-      el.innerHTML = '<option value="">' + blank + '</option>' + list.map(function (i) { return '<option value="' + i + '">#' + esc(pl(i).num) + ' ' + esc(pl(i).name) + '</option>'; }).join('');
-      el.value = list.indexOf(cur) >= 0 ? cur : '';
+    function opts(list, cur, blank) {
+      return '<option value=""' + (cur ? '' : ' selected') + '>' + blank + '</option>' + list.map(function (i) {
+        return '<option value="' + i + '"' + (i === cur ? ' selected' : '') + '>#' + esc(pl(i).num) + ' ' + esc(pl(i).name) + '</option>';
+      }).join('');
     }
+    var h = '<h2>Game awards</h2><div class="muted">' + esc(g.opp ? 'vs ' + g.opp : 'Game') + ' · ' + esc(g.date) + '. Pick the top three. Each can have a player who gets an assist point, including one of the other top three.</div>';
+    if (!ids.length) h += '<div class="note bad">No players are recorded for this game, so there is nobody to pick. Use Edit this game record to add players first.</div>';
     AWARDS.forEach(function (a) {
-      var k = a[0], mine = val[k + 'p'];
-      var taken = AWARDS.filter(function (o) { return o[0] !== k; }).map(function (o) { return val[o[0] + 'p']; });
-      fill($('#aw-' + k + '-p'), ids.filter(function (i) { return taken.indexOf(i) < 0; }), mine, 'Not awarded');
-      mine = $('#aw-' + k + '-p').value;
-      var ae = $('#aw-' + k + '-a');
-      fill(ae, ids.filter(function (i) { return i !== mine; }), mine ? val[k + 'a'] : '', mine ? 'No assist' : 'Choose a winner first');
-      ae.disabled = !mine;
+      var k = a[0], c = st[k], others = AWARDS.filter(function (o) { return o[0] !== k; }).map(function (o) { return st[o[0]].p; });
+      h += '<div class="card flat stack" style="gap:8px"><div class="field"><label for="aw-' + k + '-p">' + a[3] + '</label><select id="aw-' + k + '-p" data-aw="' + k + '-p">' +
+        opts(ids.filter(function (i) { return others.indexOf(i) < 0; }), c.p, 'Not awarded') + '</select></div>' +
+        '<div class="field"><label for="aw-' + k + '-a">Assist · 1 point (optional)</label><select id="aw-' + k + '-a" data-aw="' + k + '-a"' + (c.p ? '' : ' disabled') + '>' +
+        opts(ids.filter(function (i) { return i !== c.p; }), c.a, c.p ? 'No assist' : 'Choose a winner first') + '</select></div></div>';
     });
+    h += '<div class="card flat stack" style="gap:8px"><div class="field"><label>Whole team · 1 point each</label><div class="seg" id="aw-team"><button class="' + (st.team ? '' : 'on') + '" data-act="teampt" data-v="0">No</button><button class="' + (st.team ? 'on' : '') + '" data-act="teampt" data-v="1">Yes, they played well</button></div>' +
+      '<span class="small muted">Everyone at the game gets 1 point.</span></div></div>';
+    var el = document.querySelector('.sheet'), y = keepScroll && el ? el.scrollTop : 0;
+    openSheet(h + '<button class="btn primary wide" data-act="saveaw" data-id="' + g.id + '">Save awards</button><button class="btn wide" data-act="closesheet">' + (awardsSet(g) ? 'Cancel' : 'Skip for now') + '</button>');
+    el = document.querySelector('.sheet'); if (keepScroll && el) el.scrollTop = y;
   }
 
   function sitsNote(g, plan) {
@@ -2115,6 +2246,116 @@ var Engine = (function () {
   }
 
 
+  /* ---- bench list: a plain schedule of who comes on and off, for whoever is running the bench ---- */
+  // Changes still to make in one period, in time order. rem is the period clock reading when the change happens.
+  function benchItems(g, plan, per, cur, tau) {
+    var ps = Engine.periodStart(g.lens, per), L = g.lens[per], prev = cur.slice(), items = [];
+    if (!plan) return items;
+    plan.segments.forEach(function (sg, si) {
+      var outs = prev.filter(function (x) { return sg.lineup.indexOf(x) < 0; }), ins = sg.lineup.filter(function (x) { return prev.indexOf(x) < 0; });
+      if ((outs.length || ins.length) && sg.per === per) items.push({ seg: si, s: sg.s, rem: Math.max(0, ps + L - sg.s), outs: outs, ins: ins, start: sg.s <= ps + 1.5, due: tau != null && sg.s <= tau + 0.5 });
+      prev = sg.lineup;
+    });
+    return items;
+  }
+  function onCourtIds(g, tau) { var st = Engine.derive(g, tau).P; return Object.keys(st).filter(function (id) { return st[id].on; }); }
+  function benchModel(g) {
+    if (!g || g.status === 'done') return null;
+    if (g.status === 'setup') {
+      var pp = previewPlan(g), C0 = Math.min(g.cfg.onCourt, g.present.length);
+      return { state: 'setup', per: 0, items: pp && g.starters.length === C0 ? benchItems(g, pp, 0, g.starters, null) : [] };
+    }
+    var c = g.clock, per = c.per, tau = tauNow(g);
+    if (c.ended && per >= g.lens.length - 1) return { state: 'over', per: per, items: [] };
+    if (inBreak(g)) {
+      var j = c.ended ? per : per - 1;
+      if (g.late && g.late.per === j) return { state: 'late', per: j, items: g.late.items.map(function (it) { return Object.assign({}, it, { due: true }); }) };
+      var tp = c.ended ? per + 1 : per;
+      return { state: 'next', per: tp, prevPer: j, items: benchItems(g, g._plan, tp, onCourtIds(g, tau), null) };
+    }
+    return { state: 'live', per: per, items: benchItems(g, g._plan, per, onCourtIds(g, tau), tau) };
+  }
+  function benchNames(ids) { return ids.map(function (id) { var p = pl(id); return '<b>#' + esc(p.num) + '</b> ' + esc(p.name); }).join(' · '); }
+  function canEqNow(g, M) { return (M.state === 'late' || M.state === 'next') && inBreak(g) && g.eq && g.eq.per === (M.state === 'late' ? M.per : M.prevPer); }
+  // Records listed changes that were made but never logged, at their listed times. count limits it to the first few.
+  function recordBench(count) {
+    var g = activeGame(); if (!g || g.status !== 'live') return;
+    var M = benchModel(g); if (!M) return;
+    var due = M.items.filter(function (it) { return it.due; }).sort(function (a, b) { return a.s - b.s; });
+    var items = due.slice(0, count);
+    if (!items.length) return;
+    var grp = 'bm:' + uid(), evs = [];
+    items.forEach(function (it) {
+      it.outs.forEach(function (id) { evs.push({ t: it.s, type: 'out', p: id, per: M.per, grp: grp }); });
+      it.ins.forEach(function (id) { evs.push({ t: it.s, type: 'in', p: id, per: M.per, grp: grp }); });
+    });
+    g.events = g.events.concat(evs);
+    g.bm = { grp: grp, late: M.state === 'late' && g.late ? JSON.parse(JSON.stringify(g.late)) : null, count: items.length, plan: g._plan ? JSON.parse(JSON.stringify(g._plan)) : null };
+    if (M.state === 'late') {
+      // any changes not ticked off stay on the list
+      var rest = M.items.slice(items.length).map(function (it) { return { s: it.s, rem: it.rem, outs: it.outs, ins: it.ins, start: it.start }; });
+      g.late = rest.length ? { per: M.per, items: rest } : null;
+      replan(g, { fresh: true });
+    } else {
+      // the changes were made as planned, so keep the rest of the plan rather than working it out again
+      advancePlan(g, { seg: items[items.length - 1].seg });
+    }
+    save(); render(); showToast(items.length === 1 ? 'Recorded 1 change' : 'Recorded ' + items.length + ' changes', true, 'benchundo');
+  }
+  function benchView(g) {
+    var h = '<div class="appbar"><h1>Bench</h1>' + teamPill() + '</div>';
+    var M = benchModel(g);
+    if (!M) return h + '<div class="card">Start a game to see the substitution list. It shows who comes on and off, and when.</div>';
+    var nm = Engine.periodName(g.cfg, M.per), due = M.items.filter(function (it) { return it.due; });
+    UI.bkey = [M.state, M.per, M.items.map(function (it) { return Math.round(it.s) + (it.due ? 'd' : ''); }).join(',')].join('|');
+    h += '<div class="stack">';
+    // heading
+    if (M.state === 'live') {
+      var c = g.clock, rem = g.lens[M.per] - clockElapsed(g);
+      h += '<div class="card bn-head"><div class="lbl">' + nm + (c.run ? ' · clock running' : ' · clock stopped') + '</div><div class="bn-clock" data-bclock>' + fmt(rem) + '</div></div>';
+    } else if (M.state === 'late') {
+      h += '<div class="card bn-head"><div class="lbl">' + nm + ' has finished</div><div class="bn-sub">These changes were listed but not yet logged.</div></div>';
+    } else if (M.state === 'next') {
+      h += '<div class="card bn-head"><div class="lbl">Next up</div><div class="bn-sub">' + nm + ' · ' + fmt(g.lens[M.per]) + '</div></div>';
+    } else if (M.state === 'over') {
+      h += '<div class="card bn-head"><div class="bn-sub">Regulation is over.</div></div>';
+    } else {
+      h += '<div class="card bn-head"><div class="lbl">Before the game</div><div class="bn-sub">' + nm + ' · ' + fmt(g.lens[0]) + '</div></div>';
+    }
+    // the list
+    if (M.items.length) {
+      h += '<div class="bn-list">' + M.items.map(function (it, ix) {
+        var when = it.start ? 'Start of ' + nm : fmt(it.rem);
+        return '<div class="bn-item' + (M.state === 'live' && it.due ? ' due' : '') + '"><div class="bn-time' + (it.start ? ' small' : '') + '">' + when + (M.state === 'live' && it.due ? '<small>NOW</small>' : '') + '</div><div class="bn-who">' +
+          (it.outs.length ? '<div class="bn-row off"><span class="bn-tag">OFF</span><span>' + benchNames(it.outs) + '</span></div>' : '') +
+          (it.ins.length ? '<div class="bn-row on"><span class="bn-tag">ON</span><span>' + benchNames(it.ins) + '</span></div>' : '') +
+          (M.state === 'late' || (M.state === 'live' && it.due) ? '<button class="btn bn-made" data-act="benchone" data-i="' + ix + '">Made</button>' : '') + '</div></div>';
+      }).join('') + '</div>';
+    } else if (M.state !== 'over') {
+      h += '<div class="card bn-empty">' + (M.state === 'live' ? 'No more changes this ' + (g.cfg.format === 'halves' ? 'half' : 'quarter') + '. The five on court stay on.' : 'No changes planned for ' + nm + '.') + '</div>';
+    }
+    // buttons
+    var canMade = M.state === 'late' || (M.state === 'live' && due.length), canEq = (M.state === 'late' || M.state === 'next') && inBreak(g);
+    var eqName = Engine.periodName(g.cfg, M.state === 'late' ? M.per : M.state === 'next' ? M.prevPer : M.per);
+    var eqDone = g.eq && canEqNow(g, M) ? '<div class="note">' + esc(g.eq.msg) + ' <button class="btn small" data-act="equndo">Undo</button></div>' : '';
+    h += '<div class="card stack" style="gap:10px">' + eqDone + '<button class="btn primary wide" data-act="benchmade"' + (canMade ? '' : ' disabled') + '>All subs made as listed</button>' +
+      '<span class="small muted">' + (canMade ? 'Records the changes above as made at their listed times.' : M.state === 'live' ? 'Available once a listed time has passed.' : 'Nothing to record yet.') + '</span>' +
+      ((M.state === 'late' || (M.state === 'live' && due.length)) ? '<button class="btn wide" data-act="benchnone">' + (M.state === 'late' ? 'None of these were made' : 'The changes due were not made') + '</button><span class="small muted">' + (M.state === 'late' ? 'Leaves them out of the record.' : 'Keeps the five on court and plans from now.') + '</span>' : '') +
+      '<button class="btn dark wide" data-act="eqq"' + (canEq ? '' : ' disabled') + '>Give the whole team equal time for ' + eqName + '</button>' +
+      '<span class="small muted">' + (canEq ? 'Replaces what was logged for ' + eqName + ' with an equal share for everyone.' : 'Available when the ' + (g.cfg.format === 'halves' ? 'half' : 'quarter') + ' ends.') + '</span></div>';
+    return h + '</div>';
+  }
+  function updateBench(g) {
+    if (UI.tab !== 'bench') return;
+    var M = benchModel(g); if (!M) return;
+    var key = [M.state, M.per, M.items.map(function (it) { return Math.round(it.s) + (it.due ? 'd' : ''); }).join(',')].join('|');
+    if (key !== UI.bkey) {
+      M.items.forEach(function (it) { var k = 'b' + M.per + '-' + Math.round(it.s); if (M.state === 'live' && it.due && !UI.alerted[k]) { UI.alerted[k] = 1; beep(3); } });
+      render(); return;
+    }
+    var el = $('[data-bclock]'); if (el && M.state === 'live') el.textContent = fmt(g.lens[M.per] - clockElapsed(g));
+  }
+
   /* ---- court positions ---- */
   // Full court drawn in feet: 50 wide, 94 long, viewBox padded by 2. Your end is the bottom half, so a full-court
   // press means dragging players up into the top half. Players can be dragged anywhere.
@@ -2263,6 +2504,7 @@ var Engine = (function () {
     if (UI.tab === 'game') h = g ? (g.status === 'setup' ? setupView(g) : liveView(g)) : homeView();
     else if (UI.tab === 'plan') h = planView(g);
     else if (UI.tab === 'court') h = courtView(g);
+    else if (UI.tab === 'bench') h = benchView(g);
     else if (UI.tab === 'season') h = seasonView();
     else h = teamView();
     var app = $('#app');
@@ -2493,6 +2735,38 @@ var Engine = (function () {
       g.events = g.orig.events; g.present = g.orig.present; g.starters = g.orig.starters; delete g.orig; delete g.edited;
       recomputeOwe(); save(); closeSheet(); render(); showToast('Original record restored');
     },
+    eqq: function () {
+      var g = activeGame(); if (!g || g.status !== 'live' || !inBreak(g)) return;
+      var c = g.clock, j = c.ended ? c.per : c.per - 1; if (j < 0) return;
+      if (g.eq && g.eq.per === j) { g.events = g.events.filter(function (e) { return e.grp !== g.eq.grp; }).concat(g.eq.removed); g.eq = null; } // redo starts from what was logged
+      var r = Engine.equalQuarter(g, j);
+      if (!r.ok) { showToast(r.msg); return; }
+      var grp = 'eq:' + uid(), nm = Engine.periodName(g.cfg, j), C = g.cfg.onCourt;
+      g.events = g.events.filter(function (e) { return r.removed.indexOf(e) < 0; }).concat(r.added.map(function (e) { return Object.assign({ per: j, grp: grp }, e); }));
+      g.late = null;
+      g.eq = { per: j, grp: grp, removed: r.removed, msg: r.players <= C ? nm + ': everyone plays the whole period.' : nm + ' set to equal time: ' + (r.max - r.min < 5 ? 'everyone gets ' + fmt(r.max) + '.' : fmt(r.min) + ' to ' + fmt(r.max) + ' each.') };
+      replan(g, { fresh: true }); save(); render();
+    },
+    benchmade: function () { recordBench(Infinity); },
+    benchone: function (d) { recordBench(Number(d.i) + 1); },
+    benchnone: function () {
+      var g = activeGame(); if (!g || g.status !== 'live') return;
+      var M = benchModel(g); if (!M) return;
+      if (M.state === 'late') { g.late = null; save(); render(); showToast('Those changes were left out'); }
+      else if (M.state === 'live') H.skip();
+    },
+    benchundo: function () {
+      var g = activeGame(); if (!g || !g.bm) return;
+      g.events = g.events.filter(function (e) { return e.grp !== g.bm.grp; });
+      if (g.bm.late) g.late = g.bm.late;
+      if (g.bm.plan) g._plan = g.bm.plan; else replan(g, { fresh: !!g.late });
+      g.bm = null; save(); render(); showToast('Changes taken back');
+    },
+    equndo: function () {
+      var g = activeGame(); if (!g || !g.eq) return;
+      g.events = g.events.filter(function (e) { return e.grp !== g.eq.grp; }).concat(g.eq.removed); g.eq = null;
+      replan(g, { fresh: true }); save(); render(); showToast('Back to what you logged');
+    },
     stab: function (d) { UI.stab = d.v; render(); },
     drawon: function () { UI.drawOn = true; if (!UI.drawColor) UI.drawColor = 'blue'; render(); },
     drawoff: function () { UI.drawOn = false; render(); },
@@ -2501,22 +2775,12 @@ var Engine = (function () {
     dclear: function () { confirmSheet('Clear the drawing?', 'All the lines on the court are removed. The players stay where they are.', 'dclear2', '', 'Clear drawing'); },
     dclear2: function () { var g = activeGame(); if (g) { g.draw = []; save(); } closeSheet(); render(); },
     creset: function () { var g = activeGame(); g.form = defaultForm(courtLineup(g)); save(); render(); },
-    teampt: function (d) {
-      UI.awardTeam = d.v === '1';
-      document.querySelectorAll('#aw-team button').forEach(function (b) { b.className = (b.dataset.v === '1') === UI.awardTeam ? 'on' : ''; });
-    },
+    teampt: function (d) { UI.aw.team = d.v === '1'; paintAwards(true); },
     awards: function (d) { openAwards(d.id); },
     saveaw: function (d) {
-      var g = DB.games.filter(function (x) { return x.id === d.id; })[0]; if (!g) return;
-      var aw = { team: !!UI.awardTeam }, seen = {}, bad = null;
-      AWARDS.forEach(function (a) {
-        var p = $('#aw-' + a[0] + '-p').value, as = $('#aw-' + a[0] + '-a').value;
-        if (p) { if (seen[p]) bad = pl(p).name + ' can only be given one place'; seen[p] = 1; }
-        if (as && as === p) bad = pl(as).name + ' cannot assist their own award';
-        if (as && !p) bad = 'Choose a player for ' + a[2].toLowerCase() + ' before adding an assist';
-        aw[a[0]] = { p: p || null, a: as || null };
-      });
-      if (bad) { showToast(bad); return; }
+      var g = gameById(d.id), st = UI.aw; if (!g || !st) return;
+      var aw = { team: !!st.team };
+      AWARDS.forEach(function (a) { var c = st[a[0]]; aw[a[0]] = { p: c.p || null, a: c.a || null }; });
       g.awards = aw; save(); closeSheet(); render(); showToast('Awards saved');
     },
     delgame: function (d) { confirmSheet('Delete this game?', 'It is removed from the season totals.', 'delgame2', 'data-id="' + d.id + '"', 'Delete game'); },
@@ -2562,7 +2826,7 @@ var Engine = (function () {
   });
   document.addEventListener('change', function (e) {
     var t = e.target;
-    if (t.id && t.id.indexOf('aw-') === 0 && UI.awardIds) { refreshAwards(false); return; }
+    if (t.dataset && t.dataset.aw && UI.aw) { var pr = t.dataset.aw.split('-'); UI.aw[pr[0]][pr[1]] = t.value; paintAwards(true); return; }
     if (t.dataset.cfg) { H.cfg({ scope: t.dataset.scope, k: t.dataset.cfg, v: t.value }); return; }
     if (t.dataset.game) { var g = activeGame(); if (g) { g[t.dataset.game] = t.value; save(); } return; }
     if (t.dataset.team) { team()[t.dataset.team] = t.value; save(); }
